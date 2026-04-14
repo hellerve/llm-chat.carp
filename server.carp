@@ -1,0 +1,254 @@
+(load "git@github.com:carpentry-org/web@0.4.0")
+(load "git@github.com:carpentry-org/llm@0.1.4")
+(load "git@github.com:carpentry-org/orm@0.1.0" "backends/sqlite3.carp")
+(load "git@github.com:carpentry-org/simplelog@0.0.3")
+
+; ---------------------------------------------------------------------------
+; Config
+; ---------------------------------------------------------------------------
+
+; Provider: "ollama" or "vllm"
+(def *provider* "ollama")
+(def *ollama-url* "http://localhost:11434")
+(def *vllm-url* "http://localhost:8000")
+(def *vllm-api-key* "")
+
+(def *default-model* "llama3")
+(def *max-tokens* 1024)
+(def *temperature* 0.7)
+; SOH byte prefixed to thinking tokens by Ollama.parse-delta
+(def *thinking-prefix* 1)
+
+(defn make-provider []
+  (if (String.= *provider* "vllm")
+    (LLM.vllm *vllm-url* *vllm-api-key*)
+    (LLM.ollama *ollama-url*)))
+
+; ---------------------------------------------------------------------------
+; Database
+; ---------------------------------------------------------------------------
+
+(deftype Chat [id Int title String messages String])
+(derive-model Chat SQLiteBackend [id Int])
+
+(def db (Result.unsafe-from-success (SQLite3.open "chats.db")))
+
+; ---------------------------------------------------------------------------
+; JSON helpers
+; ---------------------------------------------------------------------------
+
+(defn json-get-str [j default]
+  (match j
+    (Maybe.Just v)
+      (match v
+        (JSON.Str s) s
+        _ default)
+    _ default))
+
+(defn json-get-int [j default]
+  (match j
+    (Maybe.Just v)
+      (match v
+        (JSON.Num n) (Double.to-int n)
+        _ default)
+    _ default))
+
+(defn json-to-message [j]
+  (let [role (json-get-str (JSON.get j "role") @"user")
+        content (json-get-str (JSON.get j "content") @"")]
+    (cond
+      (= &role "system") (Message.system &content)
+      (= &role "assistant") (Message.assistant &content)
+      (Message.user &content))))
+
+(defn parse-messages [body]
+  (match (JSON.get body "messages")
+    (Maybe.Just (JSON.Arr items))
+      (Array.copy-map
+        &(fn [b] (json-to-message (Box.peek b)))
+        &items)
+    _ []))
+
+; ---------------------------------------------------------------------------
+; Chat persistence
+; ---------------------------------------------------------------------------
+
+(defn make-title [body]
+  (let [raw (json-get-str (JSON.get body "messages")
+              @"")
+        ; Find the last user message content for the title
+        title (json-get-str (JSON.get body "title") @"")]
+    (if (> (String.length &title) 0)
+      title
+      ; Extract from the last user message in the raw JSON
+      (match (JSON.get body "messages")
+        (Maybe.Just (JSON.Arr items))
+          (let [last-idx (Int.dec (Array.length &items))
+                last-msg (Box.peek (Array.unsafe-nth &items last-idx))
+                content (json-get-str (JSON.get last-msg "content") @"New chat")]
+            (if (> (String.length &content) 50)
+              (String.concat &[(String.byte-slice &content 0 50) @"..."])
+              content))
+        _ @"New chat"))))
+
+(defn save-chat [body chat-id response-content]
+  (let [msgs-json (match (JSON.get body "messages")
+                    (Maybe.Just (JSON.Arr items))
+                      (match (JSON.str &(JSON.Arr
+                        (Array.push-back items
+                          (Box.init (JSON.obj
+                            [(JSON.entry @"role" (JSON.Str @"assistant"))
+                             (JSON.entry @"content" (JSON.Str @response-content))])))))
+                        (Result.Success s) s
+                        _ @"[]")
+                    _ @"[]")]
+    (if (= chat-id 0)
+      ; New chat
+      (let [title (make-title body)
+            chat (Chat.init 0 title msgs-json)
+            new-id (Chat.insert &db &chat)]
+        (do (Log.info "saved new chat id=%d" new-id)
+            new-id))
+      ; Update existing
+      (let [title (match (Chat.find-by-id &db &chat-id)
+                    (Result.Success existing) @(Chat.title &existing)
+                    _ (make-title body))
+            chat (Chat.init chat-id title msgs-json)]
+        (do (Chat.update &db &chat)
+            (Log.info "updated chat id=%d" chat-id)
+            chat-id)))))
+
+(defn chat-to-json [chat]
+  (JSON.obj [(JSON.entry @"id" (JSON.Num (Double.from-int @(Chat.id chat))))
+             (JSON.entry @"title" (JSON.Str @(Chat.title chat)))]))
+
+(defn chat-detail-to-json [chat]
+  (let [msgs-parsed (match (JSON.parse (Chat.messages chat))
+                      (Result.Success j) j
+                      _ (JSON.Arr []))]
+    (JSON.obj [(JSON.entry @"id" (JSON.Num (Double.from-int @(Chat.id chat))))
+               (JSON.entry @"title" (JSON.Str @(Chat.title chat)))
+               (JSON.entry @"messages" msgs-parsed)])))
+
+; ---------------------------------------------------------------------------
+; REST endpoints for chat CRUD
+; ---------------------------------------------------------------------------
+
+(defn api-chats [req params]
+  (match (Chat.find-all &db)
+    (Result.Success chats)
+      (Response.json &(JSON.Arr
+        (Array.copy-map &(fn [c] (Box.init (chat-to-json c))) &chats)))
+    (Result.Error e)
+      (Response.with-status (Response.text @&e) 500 @"Internal Server Error")))
+
+(defn api-chat-detail [req params]
+  (match (Int.from-string &(Map.get params "id"))
+    (Maybe.Nothing) (Response.bad-request)
+    (Maybe.Just id)
+      (match (Chat.find-by-id &db &id)
+        (Result.Success chat) (Response.json &(chat-detail-to-json &chat))
+        (Result.Error _) (Response.not-found))))
+
+(defn api-chat-delete [req params]
+  (match (Int.from-string &(Map.get params "id"))
+    (Maybe.Nothing) (Response.bad-request)
+    (Maybe.Just id)
+      (do (Chat.delete-by-id &db &id)
+          (Log.info "deleted chat id=%d" id)
+          (Response.json &(JSON.Obj {})))))
+
+; ---------------------------------------------------------------------------
+; WebSocket response helpers
+; ---------------------------------------------------------------------------
+
+(defn ws-send-json [ws j]
+  (match (JSON.str &j)
+    (Result.Success s) (WebSocket.send-now ws &s)
+    _ ()))
+
+(defn ws-send-token [ws tok]
+  (if (and (> (String.length &tok) 0)
+           (= (Char.to-int (String.char-at &tok 0)) *thinking-prefix*))
+    (ws-send-json ws (JSON.obj
+      [(JSON.entry @"type" (JSON.Str @"thinking"))
+       (JSON.entry @"content" (JSON.Str (String.byte-slice &tok 1 (String.length &tok))))]))
+    (ws-send-json ws (JSON.obj
+      [(JSON.entry @"type" (JSON.Str @"token"))
+       (JSON.entry @"content" (JSON.Str tok))]))))
+
+(defn ws-send-done [ws out-tokens chat-id]
+  (ws-send-json ws (JSON.obj
+    [(JSON.entry @"type" (JSON.Str @"done"))
+     (JSON.entry @"output_tokens" (JSON.Num (Double.from-int out-tokens)))
+     (JSON.entry @"chat_id" (JSON.Num (Double.from-int chat-id)))])))
+
+(defn ws-send-error [ws msg]
+  (ws-send-json ws (JSON.obj
+    [(JSON.entry @"type" (JSON.Str @"error"))
+     (JSON.entry @"message" (JSON.Str msg))])))
+
+; ---------------------------------------------------------------------------
+; WebSocket handler
+; ---------------------------------------------------------------------------
+
+(defn ws-chat [event params ws]
+  (match-ref event
+    (WSEvent.Connect)
+      (Log.info "ws connect fd=%d" @(WebSocket.fd ws))
+    (WSEvent.Close)
+      (Log.info "ws close fd=%d" @(WebSocket.fd ws))
+    (WSEvent.Message msg)
+      (match (JSON.parse msg)
+        (Result.Error _)
+          (ws-send-error ws @"invalid JSON")
+        (Result.Success body)
+          (let [messages (parse-messages &body)
+                model (json-get-str (JSON.get &body "model") @*default-model*)
+                chat-id (json-get-int (JSON.get &body "chat_id") 0)
+                n-msgs (Array.length &messages)]
+            (do
+              (Log.info "ws chat model=%s messages=%d chat_id=%d" &model n-msgs chat-id)
+              (if (= n-msgs 0)
+                (ws-send-error ws @"no messages")
+                (let [config (make-provider)
+                      llm-req (LLM.chat-request &model messages *max-tokens* *temperature*)]
+                  (match (LLM.chat-stream &config &llm-req)
+                    (Result.Success stream)
+                      (let-do [out-tok 0
+                               response @""]
+                        (while-do true
+                          (match (LlmStream.poll &stream)
+                            (Maybe.Nothing) (break)
+                            (Maybe.Just tok)
+                              (let [is-thinking (and (> (String.length &tok) 0)
+                                                    (= (Char.to-int (String.char-at &tok 0))
+                                                       *thinking-prefix*))]
+                                (do
+                                  (set! out-tok (Int.inc out-tok))
+                                  (ws-send-token ws @&tok)
+                                  (unless is-thinking
+                                    (set! response (String.concat &[response @&tok])))))))
+                        (LlmStream.close stream)
+                        (let [saved-id (save-chat &body chat-id &response)]
+                          (do (Log.info "ws done tokens=%d chat_id=%d" out-tok saved-id)
+                              (ws-send-done ws out-tok saved-id))))
+                    (Result.Error e)
+                      (let [err (LLMError.str &e)]
+                        (do (Log.error "ws llm error: %s" &err)
+                            (ws-send-error ws err)))))))))))
+
+; ---------------------------------------------------------------------------
+; Main
+; ---------------------------------------------------------------------------
+
+(defserver "0.0.0.0" 3000
+  (Chat.create-table &db)
+  (SimpleLog.install Log.INFO)
+  (before log-before)
+  (after log-after)
+  (GET    "/api/chats"     api-chats)
+  (GET    "/api/chats/:id" api-chat-detail)
+  (DELETE "/api/chats/:id" api-chat-delete)
+  (WS "/ws/chat" ws-chat)
+  (static "frontend/dist"))
