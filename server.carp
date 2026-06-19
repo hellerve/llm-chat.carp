@@ -3,10 +3,6 @@
 (load "git@github.com:carpentry-org/orm@0.1.0" "backends/sqlite3.carp")
 (load "git@github.com:carpentry-org/simplelog@0.0.3")
 
-; ---------------------------------------------------------------------------
-; Config
-; ---------------------------------------------------------------------------
-
 ; Provider: "ollama" or "vllm"
 (def *provider* "ollama")
 (def *ollama-url* "http://localhost:11434")
@@ -24,18 +20,10 @@
     (LLM.vllm *vllm-url* *vllm-api-key*)
     (LLM.ollama *ollama-url*)))
 
-; ---------------------------------------------------------------------------
-; Database
-; ---------------------------------------------------------------------------
-
 (deftype Chat [id Int title String messages String])
 (derive-model Chat SQLiteBackend [id Int])
 
 (def db (Result.unsafe-from-success (SQLite3.open "chats.db")))
-
-; ---------------------------------------------------------------------------
-; JSON helpers
-; ---------------------------------------------------------------------------
 
 (defn json-get-str [j default]
   (match j
@@ -69,18 +57,12 @@
         &items)
     _ []))
 
-; ---------------------------------------------------------------------------
-; Chat persistence
-; ---------------------------------------------------------------------------
-
 (defn make-title [body]
   (let [raw (json-get-str (JSON.get body "messages")
               @"")
-        ; Find the last user message content for the title
         title (json-get-str (JSON.get body "title") @"")]
     (if (> (String.length &title) 0)
       title
-      ; Extract from the last user message in the raw JSON
       (match (JSON.get body "messages")
         (Maybe.Just (JSON.Arr items))
           (let [last-idx (Int.dec (Array.length &items))
@@ -103,13 +85,11 @@
                         _ @"[]")
                     _ @"[]")]
     (if (= chat-id 0)
-      ; New chat
       (let [title (make-title body)
             chat (Chat.init 0 title msgs-json)
             new-id (Chat.insert &db &chat)]
         (do (Log.info "saved new chat id=%d" new-id)
             new-id))
-      ; Update existing
       (let [title (match (Chat.find-by-id &db &chat-id)
                     (Result.Success existing) @(Chat.title &existing)
                     _ (make-title body))
@@ -129,10 +109,6 @@
     (JSON.obj [(JSON.entry @"id" (JSON.Num (Double.from-int @(Chat.id chat))))
                (JSON.entry @"title" (JSON.Str @(Chat.title chat)))
                (JSON.entry @"messages" msgs-parsed)])))
-
-; ---------------------------------------------------------------------------
-; REST endpoints for chat CRUD
-; ---------------------------------------------------------------------------
 
 (defn api-chats [req params]
   (match (Chat.find-all &db)
@@ -157,10 +133,6 @@
       (do (Chat.delete-by-id &db &id)
           (Log.info "deleted chat id=%d" id)
           (Response.json &(JSON.Obj {})))))
-
-; ---------------------------------------------------------------------------
-; WebSocket response helpers
-; ---------------------------------------------------------------------------
 
 (defn ws-send-json [ws j]
   (match (JSON.str &j)
@@ -187,10 +159,6 @@
   (ws-send-json ws (JSON.obj
     [(JSON.entry @"type" (JSON.Str @"error"))
      (JSON.entry @"message" (JSON.Str msg))])))
-
-; ---------------------------------------------------------------------------
-; WebSocket handler
-; ---------------------------------------------------------------------------
 
 (defn ws-chat [event params ws]
   (match-ref event
@@ -237,10 +205,6 @@
                       (let [err (LLMError.str &e)]
                         (do (Log.error "ws llm error: %s" &err)
                             (ws-send-error ws err)))))))))))
-
-; ---------------------------------------------------------------------------
-; Main
-; ---------------------------------------------------------------------------
 
 (defserver "0.0.0.0" 3000
   (Chat.create-table &db)
