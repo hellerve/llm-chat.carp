@@ -67,11 +67,15 @@ The client sends JSON messages to `/ws/chat`:
     {"role": "user", "content": "..."}
   ],
   "model": "gpt-oss:20b",
+  "provider": "ollama",
+  "host": "http://otherbox:11434",
   "chat_id": 1
 }
 ```
 
 `chat_id` is optional. Omit it to create a new chat; include it to continue an existing one. The server echoes back the `chat_id` in the `done` message (useful for capturing the id of a newly created chat).
+
+`provider` (`"ollama"` or `"vllm"`) and `host` are also optional and let the client pick the LLM backend per request, overriding the `*provider*`/`*ollama-url*`/`*vllm-url*` defaults in `server.carp`. Omit them (or send empty strings) to use the configured defaults. The frontend exposes both in the header so you can route to another host without rebuilding. The `*vllm-api-key*` stays server-side and is never taken from the request.
 
 The server responds with a stream of JSON frames:
 

@@ -4,6 +4,12 @@ import remarkGfm from 'remark-gfm'
 
 const SYSTEM_PROMPT = 'You are a helpful assistant. Be concise.'
 
+function prefersDark() {
+  const stored = localStorage.getItem('theme')
+  if (stored) return stored === 'dark'
+  return matchMedia('(prefers-color-scheme: dark)').matches
+}
+
 function useWebSocket(url, handlers) {
   const wsRef = useRef(null)
   const hRef = useRef(handlers)
@@ -11,21 +17,41 @@ function useWebSocket(url, handlers) {
   const [connected, setConnected] = useState(false)
 
   useEffect(() => {
-    const ws = new WebSocket(url)
-    wsRef.current = ws
-    ws.onopen = () => setConnected(true)
-    ws.onclose = () => { setConnected(false); hRef.current.onClose?.() }
-    ws.onmessage = (e) => {
-      try {
-        const data = JSON.parse(e.data)
-        const h = hRef.current
-        if (data.type === 'token') h.onToken(data.content)
-        else if (data.type === 'thinking') h.onThinking(data.content)
-        else if (data.type === 'done') h.onDone(data)
-        else if (data.type === 'error') h.onError(data.message)
-      } catch { /* non-JSON frame */ }
+    let stopped = false
+    let retry = null
+    let delay = 1000 // backoff: 1s, 2s, 4s ... capped at 10s, reset on open
+
+    const connect = () => {
+      const ws = new WebSocket(url)
+      wsRef.current = ws
+      ws.onopen = () => { delay = 1000; setConnected(true) }
+      ws.onmessage = (e) => {
+        try {
+          const data = JSON.parse(e.data)
+          const h = hRef.current
+          if (data.type === 'token') h.onToken(data.content)
+          else if (data.type === 'thinking') h.onThinking(data.content)
+          else if (data.type === 'done') h.onDone(data)
+          else if (data.type === 'error') h.onError(data.message)
+        } catch { /* non-JSON frame */ }
+      }
+      // a failed connect also fires onclose, so reconnection is handled here
+      ws.onclose = () => {
+        setConnected(false)
+        hRef.current.onClose?.()
+        if (!stopped) {
+          retry = setTimeout(connect, delay)
+          delay = Math.min(delay * 2, 10000)
+        }
+      }
     }
-    return () => ws.close()
+
+    connect()
+    return () => {
+      stopped = true
+      clearTimeout(retry)
+      wsRef.current?.close()
+    }
   }, [url])
 
   const send = useCallback((data) => {
@@ -50,10 +76,23 @@ export default function App() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [model, setModel] = useState('gpt-oss:20b')
+  const [provider, setProvider] = useState(() => localStorage.getItem('provider') || 'ollama')
+  const [host, setHost] = useState(() => localStorage.getItem('host') || '')
+  const [dark, setDark] = useState(prefersDark)
   const [outputTokens, setOutputTokens] = useState(0)
   const [chats, setChats] = useState([])
   const [chatId, setChatId] = useState(null)
   const endRef = useRef(null)
+
+  const t = dark ? THEMES.dark : THEMES.light
+  const styles = makeStyles(t)
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+    localStorage.setItem('theme', dark ? 'dark' : 'light')
+  }, [dark])
+  useEffect(() => { localStorage.setItem('provider', provider) }, [provider])
+  useEffect(() => { localStorage.setItem('host', host) }, [host])
 
   const loadChats = () =>
     fetch('/api/chats').then(r => r.json()).then(setChats).catch(() => {})
@@ -94,6 +133,17 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading])
 
+  // send a history (already excluding any trailing assistant placeholder) to the backend
+  const sendChat = (history) => {
+    send({
+      messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...history],
+      model,
+      provider,
+      ...(host.trim() ? { host: host.trim() } : {}),
+      ...(chatId ? { chat_id: chatId } : {})
+    })
+  }
+
   const submit = (e) => {
     e.preventDefault()
     if (!input.trim() || loading || !connected) return
@@ -104,12 +154,19 @@ export default function App() {
     setInput('')
     setLoading(true)
     setError(null)
+    sendChat(updated)
+  }
 
-    send({
-      messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...updated],
-      model,
-      ...(chatId ? { chat_id: chatId } : {})
-    })
+  // drop the last assistant reply and ask the model for a fresh one
+  const regenerate = () => {
+    if (loading || !connected) return
+    const history = [...messages]
+    while (history.length && history[history.length - 1].role === 'assistant') history.pop()
+    if (!history.length) return
+    setMessages([...history, { role: 'assistant', content: '', streaming: true }])
+    setLoading(true)
+    setError(null)
+    sendChat(history)
   }
 
   const newChat = () => {
@@ -148,7 +205,7 @@ export default function App() {
             <div
               key={c.id}
               onClick={() => loadChat(c.id)}
-              style={{ ...styles.chatItem, background: c.id === chatId ? '#e5e7eb' : 'transparent' }}
+              style={{ ...styles.chatItem, background: c.id === chatId ? t.itemActive : 'transparent' }}
             >
               <span style={styles.chatTitle}>{c.title}</span>
               <button onClick={(e) => deleteChat(c.id, e)} style={styles.deleteBtn}>x</button>
@@ -161,13 +218,31 @@ export default function App() {
         <div style={styles.header}>
           <span style={styles.title}>carp chat</span>
           <div style={styles.controls}>
-            <span style={{ ...styles.dot, background: connected ? '#22c55e' : '#ef4444' }} />
+            <span style={{ ...styles.dot, background: connected ? t.ok : t.err }} />
+            <select value={provider} onChange={e => setProvider(e.target.value)} style={styles.select}>
+              <option value="ollama">ollama</option>
+              <option value="vllm">vllm</option>
+            </select>
+            <input
+              value={host}
+              onChange={e => setHost(e.target.value)}
+              style={styles.hostInput}
+              placeholder={provider === 'vllm' ? 'http://host:8000' : 'http://host:11434'}
+              title="LLM backend base URL — include the scheme, e.g. http://192.168.1.40:11434. Leave blank for the server default."
+            />
             <input
               value={model}
               onChange={e => setModel(e.target.value)}
               style={styles.modelInput}
               placeholder="model"
             />
+            <button
+              onClick={() => setDark(d => !d)}
+              style={styles.iconBtn}
+              title={dark ? 'switch to light mode' : 'switch to dark mode'}
+            >
+              {dark ? '☀' : '☾'}
+            </button>
           </div>
         </div>
 
@@ -175,35 +250,44 @@ export default function App() {
           {messages.length === 0 && !loading && (
             <div style={styles.empty}>send a message to start chatting</div>
           )}
-          {messages.map((m, i) => (
-            <div key={i} style={{
-              ...styles.message,
-              alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start',
-              background: m.role === 'user' ? '#2563eb' : '#f3f4f6',
-              color: m.role === 'user' ? '#fff' : '#111',
-            }}>
-              <div style={styles.role}>{m.role}</div>
-              {m.thinking && (
-                <details style={styles.thinking}>
-                  <summary style={styles.thinkingSummary}>thinking</summary>
-                  <div style={styles.thinkingContent}>{m.thinking}</div>
-                </details>
-              )}
-              {m.role === 'assistant' ? (
-                <div className="md" style={styles.mdContent}>
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
-                  {m.streaming && <span style={styles.cursor}>|</span>}
+          {messages.map((m, i) => {
+            const canRegen = i === messages.length - 1 && m.role === 'assistant' && !m.streaming && !loading
+            return (
+              <div key={i} style={styles.messageRow(m.role)}>
+                <div style={{
+                  ...styles.message,
+                  background: m.role === 'user' ? t.accent : t.asstBubble,
+                  color: m.role === 'user' ? t.onAccent : t.asstText,
+                }}>
+                  <div style={styles.role}>{m.role}</div>
+                  {m.thinking && (
+                    <details style={styles.thinking}>
+                      <summary style={styles.thinkingSummary}>thinking</summary>
+                      <div style={styles.thinkingContent}>{m.thinking}</div>
+                    </details>
+                  )}
+                  {m.role === 'assistant' ? (
+                    <div className="md" style={styles.mdContent}>
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                      {m.streaming && <span style={styles.cursor}>|</span>}
+                    </div>
+                  ) : (
+                    <div style={styles.content}>
+                      {m.content}
+                      {m.streaming && <span style={styles.cursor}>|</span>}
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <div style={styles.content}>
-                  {m.content}
-                  {m.streaming && <span style={styles.cursor}>|</span>}
-                </div>
-              )}
-            </div>
-          ))}
+                {canRegen && (
+                  <button onClick={regenerate} style={styles.regenBtn} disabled={!connected}>
+                    {'↻'} regenerate
+                  </button>
+                )}
+              </div>
+            )
+          })}
           {error && (
-            <div style={{ ...styles.message, alignSelf: 'center', background: '#fef2f2', color: '#b91c1c' }}>
+            <div style={{ ...styles.message, alignSelf: 'center', background: t.errBubbleBg, color: t.errBubbleText }}>
               {error}
             </div>
           )}
@@ -226,80 +310,120 @@ export default function App() {
 
         <div style={styles.status}>
           {outputTokens > 0 ? `${outputTokens} output tokens` : 'no tokens used yet'}
-          {' \u00b7 '}powered by carp
+          {' · '}powered by carp
         </div>
       </div>
     </div>
   )
 }
 
-const styles = {
-  layout: {
-    display: 'flex', height: '100dvh',
-    fontFamily: 'system-ui, -apple-system, sans-serif',
+const THEMES = {
+  light: {
+    bg: '#ffffff', panel: '#fafafa', border: '#e5e7eb', borderFaint: '#f0f0f0',
+    text: '#111111', muted: '#9ca3af', accent: '#2563eb', onAccent: '#ffffff',
+    asstBubble: '#f3f4f6', asstText: '#111111', inputBg: '#ffffff', inputBorder: '#d1d5db',
+    itemActive: '#e5e7eb', thinkingBg: 'rgba(0,0,0,0.04)', deleteBtn: '#999999',
+    ok: '#22c55e', err: '#ef4444', errBubbleBg: '#fef2f2', errBubbleText: '#b91c1c',
   },
-  sidebar: {
-    width: 220, borderRight: '1px solid #e5e7eb', display: 'flex',
-    flexDirection: 'column', background: '#fafafa', flexShrink: 0,
+  dark: {
+    bg: '#0f1115', panel: '#15181e', border: '#262b33', borderFaint: '#1f242b',
+    text: '#e4e4e7', muted: '#7c8493', accent: '#3b82f6', onAccent: '#ffffff',
+    asstBubble: '#1c2027', asstText: '#e4e4e7', inputBg: '#1c2027', inputBorder: '#2f3540',
+    itemActive: '#262b33', thinkingBg: 'rgba(255,255,255,0.06)', deleteBtn: '#6b7280',
+    ok: '#22c55e', err: '#ef4444', errBubbleBg: '#3a1d1d', errBubbleText: '#fca5a5',
   },
-  newBtn: {
-    margin: 12, padding: '8px 12px', fontSize: 13, background: '#2563eb',
-    color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer',
-  },
-  chatList: { flex: 1, overflowY: 'auto' },
-  chatItem: {
-    display: 'flex', alignItems: 'center', padding: '8px 12px',
-    cursor: 'pointer', gap: 4, borderBottom: '1px solid #f0f0f0',
-  },
-  chatTitle: {
-    flex: 1, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  deleteBtn: {
-    border: 'none', background: 'none', color: '#999', cursor: 'pointer',
-    fontSize: 12, padding: '2px 4px', flexShrink: 0,
-  },
-  main: {
-    flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0,
-  },
-  header: {
-    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-    padding: '12px 16px', borderBottom: '1px solid #e5e7eb',
-  },
-  title: { fontSize: 18, fontWeight: 600 },
-  controls: { display: 'flex', gap: 8, alignItems: 'center' },
-  dot: { width: 8, height: 8, borderRadius: '50%', display: 'inline-block' },
-  modelInput: {
-    padding: '4px 8px', fontSize: 13,
-    border: '1px solid #d1d5db', borderRadius: 4, width: 120,
-  },
-  messages: {
-    flex: 1, overflowY: 'auto', padding: 16,
-    display: 'flex', flexDirection: 'column', gap: 12,
-  },
-  empty: { color: '#9ca3af', textAlign: 'center', marginTop: 'auto', marginBottom: 'auto' },
-  message: { maxWidth: '80%', padding: '8px 12px', borderRadius: 12, fontSize: 14, lineHeight: 1.5 },
-  role: { fontSize: 11, opacity: 0.6, marginBottom: 2 },
-  content: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
-  mdContent: { wordBreak: 'break-word' },
-  thinking: { fontSize: 12, marginBottom: 4, borderRadius: 6, background: 'rgba(0,0,0,0.04)' },
-  thinkingSummary: { cursor: 'pointer', padding: '4px 8px', opacity: 0.5, fontSize: 11 },
-  thinkingContent: {
-    padding: '4px 8px 8px', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-    opacity: 0.6, maxHeight: 200, overflowY: 'auto',
-  },
-  cursor: { opacity: 0.4 },
-  inputArea: { display: 'flex', gap: 8, padding: '12px 16px', borderTop: '1px solid #e5e7eb' },
-  input: {
-    flex: 1, padding: '10px 12px', fontSize: 14,
-    border: '1px solid #d1d5db', borderRadius: 8, outline: 'none',
-  },
-  sendBtn: {
-    padding: '10px 20px', fontSize: 14, background: '#2563eb', color: '#fff',
-    border: 'none', borderRadius: 8, cursor: 'pointer',
-  },
-  status: {
-    padding: '8px 16px', fontSize: 12, color: '#9ca3af',
-    textAlign: 'center', borderTop: '1px solid #e5e7eb',
-  },
+}
+
+function makeStyles(t) {
+  return {
+    layout: {
+      display: 'flex', height: '100dvh', background: t.bg, color: t.text,
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+    },
+    sidebar: {
+      width: 220, borderRight: `1px solid ${t.border}`, display: 'flex',
+      flexDirection: 'column', background: t.panel, flexShrink: 0,
+    },
+    newBtn: {
+      margin: 12, padding: '8px 12px', fontSize: 13, background: t.accent,
+      color: t.onAccent, border: 'none', borderRadius: 6, cursor: 'pointer',
+    },
+    chatList: { flex: 1, overflowY: 'auto' },
+    chatItem: {
+      display: 'flex', alignItems: 'center', padding: '8px 12px',
+      cursor: 'pointer', gap: 4, borderBottom: `1px solid ${t.borderFaint}`,
+    },
+    chatTitle: {
+      flex: 1, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+    },
+    deleteBtn: {
+      border: 'none', background: 'none', color: t.deleteBtn, cursor: 'pointer',
+      fontSize: 12, padding: '2px 4px', flexShrink: 0,
+    },
+    main: {
+      flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0,
+    },
+    header: {
+      display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+      padding: '12px 16px', borderBottom: `1px solid ${t.border}`, gap: 8,
+    },
+    title: { fontSize: 18, fontWeight: 600, flexShrink: 0 },
+    controls: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' },
+    dot: { width: 8, height: 8, borderRadius: '50%', display: 'inline-block', flexShrink: 0 },
+    select: {
+      padding: '4px 8px', fontSize: 13, background: t.inputBg, color: t.text,
+      border: `1px solid ${t.inputBorder}`, borderRadius: 4,
+    },
+    hostInput: {
+      padding: '4px 8px', fontSize: 13, background: t.inputBg, color: t.text,
+      border: `1px solid ${t.inputBorder}`, borderRadius: 4, width: 180,
+    },
+    modelInput: {
+      padding: '4px 8px', fontSize: 13, background: t.inputBg, color: t.text,
+      border: `1px solid ${t.inputBorder}`, borderRadius: 4, width: 120,
+    },
+    iconBtn: {
+      padding: '4px 8px', fontSize: 14, lineHeight: 1, background: t.inputBg, color: t.text,
+      border: `1px solid ${t.inputBorder}`, borderRadius: 4, cursor: 'pointer',
+    },
+    messages: {
+      flex: 1, overflowY: 'auto', padding: 16,
+      display: 'flex', flexDirection: 'column', gap: 12,
+    },
+    empty: { color: t.muted, textAlign: 'center', marginTop: 'auto', marginBottom: 'auto' },
+    messageRow: (role) => ({
+      display: 'flex', flexDirection: 'column', gap: 2, maxWidth: '80%',
+      alignSelf: role === 'user' ? 'flex-end' : 'flex-start',
+      alignItems: role === 'user' ? 'flex-end' : 'flex-start',
+    }),
+    message: { padding: '8px 12px', borderRadius: 12, fontSize: 14, lineHeight: 1.5 },
+    role: { fontSize: 11, opacity: 0.6, marginBottom: 2 },
+    content: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+    mdContent: { wordBreak: 'break-word' },
+    thinking: { fontSize: 12, marginBottom: 4, borderRadius: 6, background: t.thinkingBg },
+    thinkingSummary: { cursor: 'pointer', padding: '4px 8px', opacity: 0.5, fontSize: 11 },
+    thinkingContent: {
+      padding: '4px 8px 8px', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+      opacity: 0.6, maxHeight: 200, overflowY: 'auto',
+    },
+    cursor: { opacity: 0.4 },
+    regenBtn: {
+      border: 'none', background: 'none', color: t.muted, cursor: 'pointer',
+      fontSize: 12, padding: '2px 4px',
+    },
+    inputArea: { display: 'flex', gap: 8, padding: '12px 16px', borderTop: `1px solid ${t.border}` },
+    input: {
+      flex: 1, padding: '10px 12px', fontSize: 14, background: t.inputBg, color: t.text,
+      border: `1px solid ${t.inputBorder}`, borderRadius: 8, outline: 'none',
+    },
+    sendBtn: {
+      padding: '10px 20px', fontSize: 14, background: t.accent, color: t.onAccent,
+      border: 'none', borderRadius: 8, cursor: 'pointer',
+    },
+    status: {
+      padding: '8px 16px', fontSize: 12, color: t.muted,
+      textAlign: 'center', borderTop: `1px solid ${t.border}`,
+    },
+  }
 }

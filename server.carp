@@ -1,6 +1,6 @@
-(load "git@github.com:carpentry-org/web@0.4.0")
-(load "git@github.com:carpentry-org/llm@0.1.4")
-(load "git@github.com:carpentry-org/orm@0.1.0" "backends/sqlite3.carp")
+(load "git@github.com:carpentry-org/web@0.6.0")
+(load "git@github.com:carpentry-org/llm@0.3.0")
+(load "git@github.com:carpentry-org/orm@0.3.0" "backends/sqlite3.carp")
 (load "git@github.com:carpentry-org/simplelog@0.0.3")
 
 ; Provider: "ollama" or "vllm"
@@ -15,15 +15,24 @@
 ; SOH byte prefixed to thinking tokens by Ollama.parse-delta
 (def *thinking-prefix* 1)
 
-(defn make-provider []
-  (if (String.= *provider* "vllm")
-    (LLM.vllm *vllm-url* *vllm-api-key*)
-    (LLM.ollama *ollama-url*)))
+; Resolve a provider config from the request. Empty provider/host fall back to
+; the configured defaults, so existing clients keep working unchanged.
+(defn make-provider [provider host]
+  (let [p (if (> (String.length provider) 0) provider *provider*)]
+    (if (String.= p "vllm")
+      (LLM.vllm (if (> (String.length host) 0) host *vllm-url*) *vllm-api-key*)
+      (LLM.ollama (if (> (String.length host) 0) host *ollama-url*)))))
 
 (deftype Chat [id Int title String messages String])
 (derive-model Chat SQLiteBackend [id Int])
 
 (def db (Result.unsafe-from-success (SQLite3.open "chats.db")))
+
+; orm 0.3.0 returns (Result () String) from writes; log failures, discard success
+(defn db-check [label r]
+  (match r
+    (Result.Success _) ()
+    (Result.Error e) (Log.error "%s failed: %s" label &e)))
 
 (defn json-get-str [j default]
   (match j
@@ -86,15 +95,19 @@
                     _ @"[]")]
     (if (= chat-id 0)
       (let [title (make-title body)
-            chat (Chat.init 0 title msgs-json)
-            new-id (Chat.insert &db &chat)]
-        (do (Log.info "saved new chat id=%d" new-id)
-            new-id))
+            chat (Chat.init 0 title msgs-json)]
+        (match (Chat.insert &db &chat)
+          (Result.Success new-id)
+            (do (Log.info "saved new chat id=%d" new-id)
+                new-id)
+          (Result.Error e)
+            (do (Log.error "insert failed: %s" &e)
+                0)))
       (let [title (match (Chat.find-by-id &db &chat-id)
                     (Result.Success existing) @(Chat.title &existing)
                     _ (make-title body))
             chat (Chat.init chat-id title msgs-json)]
-        (do (Chat.update &db &chat)
+        (do (db-check "update" (Chat.update &db &chat))
             (Log.info "updated chat id=%d" chat-id)
             chat-id)))))
 
@@ -130,7 +143,7 @@
   (match (Int.from-string &(Map.get params "id"))
     (Maybe.Nothing) (Response.bad-request)
     (Maybe.Just id)
-      (do (Chat.delete-by-id &db &id)
+      (do (db-check "delete" (Chat.delete-by-id &db &id))
           (Log.info "deleted chat id=%d" id)
           (Response.json &(JSON.Obj {})))))
 
@@ -173,13 +186,15 @@
         (Result.Success body)
           (let [messages (parse-messages &body)
                 model (json-get-str (JSON.get &body "model") @*default-model*)
+                provider (json-get-str (JSON.get &body "provider") @"")
+                host (json-get-str (JSON.get &body "host") @"")
                 chat-id (json-get-int (JSON.get &body "chat_id") 0)
                 n-msgs (Array.length &messages)]
             (do
-              (Log.info "ws chat model=%s messages=%d chat_id=%d" &model n-msgs chat-id)
+              (Log.info "ws chat model=%s provider=%s messages=%d chat_id=%d" &model &provider n-msgs chat-id)
               (if (= n-msgs 0)
                 (ws-send-error ws @"no messages")
-                (let [config (make-provider)
+                (let [config (make-provider &provider &host)
                       llm-req (LLM.chat-request &model messages *max-tokens* *temperature*)]
                   (match (LLM.chat-stream &config &llm-req)
                     (Result.Success stream)
@@ -207,7 +222,7 @@
                             (ws-send-error ws err)))))))))))
 
 (defserver "0.0.0.0" 3000
-  (Chat.create-table &db)
+  (db-check "create-table" (Chat.create-table &db))
   (SimpleLog.install Log.INFO)
   (before log-before)
   (after log-after)
