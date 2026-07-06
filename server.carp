@@ -10,7 +10,8 @@
 (def *vllm-api-key* "")
 
 (def *default-model* "llama3")
-(def *max-tokens* 1024)
+; -1 = generate until EOS (no artificial output cap); bounded by context window
+(def *max-tokens* -1)
 (def *temperature* 0.7)
 ; SOH byte prefixed to thinking tokens by Ollama.parse-delta
 (def *thinking-prefix* 1)

@@ -2,8 +2,6 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-const SYSTEM_PROMPT = 'You are a helpful assistant. Be concise.'
-
 function prefersDark() {
   const stored = localStorage.getItem('theme')
   if (stored) return stored === 'dark'
@@ -82,6 +80,9 @@ export default function App() {
   const [outputTokens, setOutputTokens] = useState(0)
   const [chats, setChats] = useState([])
   const [chatId, setChatId] = useState(null)
+  const [editingIndex, setEditingIndex] = useState(null)
+  const [editText, setEditText] = useState('')
+  const [copiedIndex, setCopiedIndex] = useState(null)
   const endRef = useRef(null)
 
   const t = dark ? THEMES.dark : THEMES.light
@@ -136,7 +137,7 @@ export default function App() {
   // send a history (already excluding any trailing assistant placeholder) to the backend
   const sendChat = (history) => {
     send({
-      messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...history],
+      messages: history,
       model,
       provider,
       ...(host.trim() ? { host: host.trim() } : {}),
@@ -169,10 +170,56 @@ export default function App() {
     sendChat(history)
   }
 
+  const copyMessage = (content, i) => {
+    navigator.clipboard?.writeText(content)
+    setCopiedIndex(i)
+    setTimeout(() => setCopiedIndex(c => (c === i ? null : c)), 1200)
+  }
+
+  // fork into a new chat, keeping everything through message i; original chat untouched
+  const branchFrom = (i) => {
+    if (loading) return
+    setMessages(messages.slice(0, i + 1))
+    setChatId(null)
+    setOutputTokens(0)
+    setEditingIndex(null)
+    setError(null)
+  }
+
+  const startEdit = (i) => {
+    setEditingIndex(i)
+    setEditText(messages[i].content)
+  }
+
+  const cancelEdit = () => {
+    setEditingIndex(null)
+    setEditText('')
+  }
+
+  // user edit re-runs from that point (drops everything after); assistant edit
+  // just replaces the reply in place and keeps the rest of the thread
+  const saveEdit = (i) => {
+    const text = editText.trim()
+    if (!text) return
+    setEditingIndex(null)
+    setEditText('')
+    if (messages[i].role === 'assistant') {
+      setMessages(messages.map((m, j) => (j === i ? { ...m, content: text } : m)))
+      return
+    }
+    if (loading || !connected) return
+    const history = [...messages.slice(0, i), { role: 'user', content: text }]
+    setMessages([...history, { role: 'assistant', content: '', streaming: true }])
+    setLoading(true)
+    setError(null)
+    sendChat(history)
+  }
+
   const newChat = () => {
     setMessages([])
     setChatId(null)
     setOutputTokens(0)
+    setEditingIndex(null)
     setError(null)
   }
 
@@ -183,6 +230,7 @@ export default function App() {
       setMessages(msgs)
       setChatId(data.id)
       setOutputTokens(0)
+      setEditingIndex(null)
       setError(null)
     } catch {
       setError('failed to load chat')
@@ -251,7 +299,33 @@ export default function App() {
             <div style={styles.empty}>send a message to start chatting</div>
           )}
           {messages.map((m, i) => {
-            const canRegen = i === messages.length - 1 && m.role === 'assistant' && !m.streaming && !loading
+            const isEditing = editingIndex === i
+            const isLast = i === messages.length - 1
+            if (isEditing) {
+              return (
+                <div key={i} style={{ ...styles.messageRow(m.role), maxWidth: '100%', width: '100%', alignSelf: 'stretch', alignItems: 'stretch' }}>
+                  <div style={styles.editBox}>
+                    <textarea
+                      value={editText}
+                      onChange={e => setEditText(e.target.value)}
+                      style={styles.editArea}
+                      rows={8}
+                      autoFocus
+                    />
+                    <div style={styles.actions}>
+                      <button
+                        onClick={() => saveEdit(i)}
+                        style={styles.actionBtn}
+                        disabled={!editText.trim() || (m.role === 'user' && !connected)}
+                      >
+                        {m.role === 'user' ? 'save & submit' : 'save'}
+                      </button>
+                      <button onClick={cancelEdit} style={styles.actionBtn}>cancel</button>
+                    </div>
+                  </div>
+                </div>
+              )
+            }
             return (
               <div key={i} style={styles.messageRow(m.role)}>
                 <div style={{
@@ -278,10 +352,23 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                {canRegen && (
-                  <button onClick={regenerate} style={styles.regenBtn} disabled={!connected}>
-                    {'↻'} regenerate
-                  </button>
+                {!m.streaming && (
+                  <div style={styles.actions}>
+                    <button onClick={() => copyMessage(m.content, i)} style={styles.actionBtn}>
+                      {copiedIndex === i ? 'copied' : 'copy'}
+                    </button>
+                    {!loading && (
+                      <button onClick={() => startEdit(i)} style={styles.actionBtn}>edit</button>
+                    )}
+                    {m.role === 'assistant' && !loading && (
+                      <button onClick={() => branchFrom(i)} style={styles.actionBtn}>branch</button>
+                    )}
+                    {isLast && m.role === 'assistant' && !loading && (
+                      <button onClick={regenerate} style={styles.actionBtn} disabled={!connected}>
+                        {'↻'} regenerate
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )
@@ -408,9 +495,16 @@ function makeStyles(t) {
       opacity: 0.6, maxHeight: 200, overflowY: 'auto',
     },
     cursor: { opacity: 0.4 },
-    regenBtn: {
+    actions: { display: 'flex', gap: 8, flexWrap: 'wrap', padding: '1px 2px' },
+    actionBtn: {
       border: 'none', background: 'none', color: t.muted, cursor: 'pointer',
       fontSize: 12, padding: '2px 4px',
+    },
+    editBox: { display: 'flex', flexDirection: 'column', gap: 6, width: '100%' },
+    editArea: {
+      width: '100%', boxSizing: 'border-box', padding: '8px 12px', fontSize: 14,
+      fontFamily: 'inherit', lineHeight: 1.5, background: t.inputBg, color: t.text,
+      border: `1px solid ${t.inputBorder}`, borderRadius: 8, outline: 'none', resize: 'vertical',
     },
     inputArea: { display: 'flex', gap: 8, padding: '12px 16px', borderTop: `1px solid ${t.border}` },
     input: {
