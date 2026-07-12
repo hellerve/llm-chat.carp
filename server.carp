@@ -1,4 +1,4 @@
-(load "git@github.com:carpentry-org/web@0.6.0")
+(load "git@github.com:carpentry-org/web@0.8.0")
 (load "git@github.com:carpentry-org/llm@0.3.0")
 (load "git@github.com:carpentry-org/orm@0.3.0" "backends/sqlite3.carp")
 (load "git@github.com:carpentry-org/simplelog@0.0.3")
@@ -151,7 +151,7 @@
 (defn ws-send-json [ws j]
   (match (JSON.str &j)
     (Result.Success s) (WebSocket.send-now ws &s)
-    _ ()))
+    _ false))
 
 (defn ws-send-token [ws tok]
   (if (and (> (String.length &tok) 0)
@@ -164,15 +164,15 @@
        (JSON.entry @"content" (JSON.Str tok))]))))
 
 (defn ws-send-done [ws out-tokens chat-id]
-  (ws-send-json ws (JSON.obj
+  (ignore (ws-send-json ws (JSON.obj
     [(JSON.entry @"type" (JSON.Str @"done"))
      (JSON.entry @"output_tokens" (JSON.Num (Double.from-int out-tokens)))
-     (JSON.entry @"chat_id" (JSON.Num (Double.from-int chat-id)))])))
+     (JSON.entry @"chat_id" (JSON.Num (Double.from-int chat-id)))]))))
 
 (defn ws-send-error [ws msg]
-  (ws-send-json ws (JSON.obj
+  (ignore (ws-send-json ws (JSON.obj
     [(JSON.entry @"type" (JSON.Str @"error"))
-     (JSON.entry @"message" (JSON.Str msg))])))
+     (JSON.entry @"message" (JSON.Str msg))]))))
 
 (defn ws-chat [event params ws]
   (match-ref event
@@ -208,11 +208,14 @@
                               (let [is-thinking (and (> (String.length &tok) 0)
                                                     (= (Char.to-int (String.char-at &tok 0))
                                                        *thinking-prefix*))]
-                                (do
-                                  (set! out-tok (Int.inc out-tok))
-                                  (ws-send-token ws @&tok)
-                                  (unless is-thinking
-                                    (set! response (String.concat &[response @&tok])))))))
+                                (if (ws-send-token ws @&tok)
+                                  (do
+                                    (set! out-tok (Int.inc out-tok))
+                                    (unless is-thinking
+                                      (set! response (String.concat &[response @&tok]))))
+                                  (do
+                                    (Log.info "ws client gone, aborting stream after %d tokens" out-tok)
+                                    (break))))))
                         (LlmStream.close stream)
                         (let [saved-id (save-chat &body chat-id &response)]
                           (do (Log.info "ws done tokens=%d chat_id=%d" out-tok saved-id)
