@@ -30,7 +30,7 @@ function useWebSocket(url, handlers) {
           if (data.type === 'token') h.onToken(data.content)
           else if (data.type === 'thinking') h.onThinking(data.content)
           else if (data.type === 'done') h.onDone(data)
-          else if (data.type === 'error') h.onError(data.message)
+          else if (data.type === 'error') h.onError(data)
         } catch { /* non-JSON frame */ }
       }
       // a failed connect also fires onclose, so reconnection is handled here
@@ -118,8 +118,20 @@ export default function App() {
       setLoading(false)
       loadChats()
     },
-    onError: (msg) => {
-      setError(msg)
+    onError: (data) => {
+      // a truncated stream still produced text, so keep it and mark it
+      // rather than dropping the partial answer on the floor
+      if (data.truncated) {
+        setMessages(prev => updateStreaming(prev, m => {
+          const msg = { role: 'assistant', content: m.content, truncated: true }
+          if (m.thinking) msg.thinking = m.thinking
+          return msg
+        }))
+        setOutputTokens(n => n + (data.output_tokens || 0))
+        if (data.chat_id) setChatId(data.chat_id)
+        loadChats()
+      }
+      setError(data.message)
       setLoading(false)
     },
     onClose: () => {
@@ -344,6 +356,11 @@ export default function App() {
                     <div className="md" style={styles.mdContent}>
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
                       {m.streaming && <span style={styles.cursor}>|</span>}
+                      {m.truncated && (
+                        <div style={styles.truncated}>
+                          cut short: the model stopped before finishing
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div style={styles.content}>
@@ -495,6 +512,10 @@ function makeStyles(t) {
       opacity: 0.6, maxHeight: 200, overflowY: 'auto',
     },
     cursor: { opacity: 0.4 },
+    truncated: {
+      marginTop: 6, paddingTop: 6, fontSize: 11, opacity: 0.7,
+      borderTop: `1px solid ${t.errBubbleText}`, color: t.errBubbleText,
+    },
     actions: { display: 'flex', gap: 8, flexWrap: 'wrap', padding: '1px 2px' },
     actionBtn: {
       border: 'none', background: 'none', color: t.muted, cursor: 'pointer',

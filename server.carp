@@ -1,5 +1,5 @@
-(load "git@github.com:carpentry-org/web@0.8.0")
-(load "git@github.com:carpentry-org/llm@0.3.0")
+(load "git@github.com:carpentry-org/web@0.8.1")
+(load "git@github.com:carpentry-org/llm@0.4.1")
 (load "git@github.com:carpentry-org/orm@0.3.0" "backends/sqlite3.carp")
 (load "git@github.com:carpentry-org/simplelog@0.0.3")
 
@@ -83,14 +83,22 @@
               content))
         _ @"New chat"))))
 
-(defn save-chat [body chat-id response-content]
+; A truncated response is still stored, flagged so the client can mark it.
+(defn assistant-entry [response-content truncated]
+  (let [base [(JSON.entry @"role" (JSON.Str @"assistant"))
+              (JSON.entry @"content" (JSON.Str @response-content))]]
+    (JSON.obj (if truncated
+                (Array.push-back base
+                                 (JSON.entry @"truncated" (JSON.Bool true)))
+                base))))
+
+(defn save-chat [body chat-id response-content truncated]
   (let [msgs-json (match (JSON.get body "messages")
                     (Maybe.Just (JSON.Arr items))
                       (match (JSON.str &(JSON.Arr
                         (Array.push-back items
-                          (Box.init (JSON.obj
-                            [(JSON.entry @"role" (JSON.Str @"assistant"))
-                             (JSON.entry @"content" (JSON.Str @response-content))])))))
+                          (Box.init (assistant-entry response-content
+                                                     truncated)))))
                         (Result.Success s) s
                         _ @"[]")
                     _ @"[]")]
@@ -174,6 +182,18 @@
     [(JSON.entry @"type" (JSON.Str @"error"))
      (JSON.entry @"message" (JSON.Str msg))]))))
 
+; The upstream stream ended without its completion marker, so whatever was
+; streamed is a partial answer. Carries the ids a normal done would, letting
+; the client keep the partial text instead of dropping it.
+(defn ws-send-truncated [ws out-tokens chat-id]
+  (ignore (ws-send-json ws (JSON.obj
+    [(JSON.entry @"type" (JSON.Str @"error"))
+     (JSON.entry @"message"
+                 (JSON.Str @"the model stopped responding before it finished"))
+     (JSON.entry @"truncated" (JSON.Bool true))
+     (JSON.entry @"output_tokens" (JSON.Num (Double.from-int out-tokens)))
+     (JSON.entry @"chat_id" (JSON.Num (Double.from-int chat-id)))]))))
+
 (defn ws-chat [event params ws]
   (match-ref event
     (WSEvent.Connect)
@@ -200,26 +220,46 @@
                   (match (LLM.chat-stream &config &llm-req)
                     (Result.Success stream)
                       (let-do [out-tok 0
-                               response @""]
+                               response @""
+                               client-gone false]
+                        ; poll-event (not poll) so the provider's completion
+                        ; marker is recorded; without it a stream that dies
+                        ; mid-answer is indistinguishable from a finished one
                         (while-do true
-                          (match (LlmStream.poll &stream)
+                          (match (LlmStream.poll-event &stream)
                             (Maybe.Nothing) (break)
-                            (Maybe.Just tok)
-                              (let [is-thinking (and (> (String.length &tok) 0)
-                                                    (= (Char.to-int (String.char-at &tok 0))
-                                                       *thinking-prefix*))]
-                                (if (ws-send-token ws @&tok)
-                                  (do
-                                    (set! out-tok (Int.inc out-tok))
-                                    (unless is-thinking
-                                      (set! response (String.concat &[response @&tok]))))
-                                  (do
-                                    (Log.info "ws client gone, aborting stream after %d tokens" out-tok)
-                                    (break))))))
-                        (LlmStream.close stream)
-                        (let [saved-id (save-chat &body chat-id &response)]
-                          (do (Log.info "ws done tokens=%d chat_id=%d" out-tok saved-id)
-                              (ws-send-done ws out-tok saved-id))))
+                            (Maybe.Just evt)
+                              (match-ref &evt
+                                (StreamEvent.ToolCallEvent _) ()
+                                (StreamEvent.Text tok)
+                                  (let [is-thinking (and (> (String.length tok) 0)
+                                                        (= (Char.to-int (String.char-at tok 0))
+                                                           *thinking-prefix*))]
+                                    (if (ws-send-token ws @tok)
+                                      (do
+                                        (set! out-tok (Int.inc out-tok))
+                                        (unless is-thinking
+                                          (set! response (String.concat &[response @tok]))))
+                                      (do
+                                        (Log.info "ws client gone, aborting stream after %d tokens" out-tok)
+                                        (set! client-gone true)
+                                        (break)))))))
+                        (let-do [completed @(LlmStream.stream-done &stream)]
+                          (LlmStream.close stream)
+                          (let [saved-id (save-chat &body
+                                                    chat-id
+                                                    &response
+                                                    (not completed))]
+                            (cond
+                              client-gone ()
+                              completed
+                                (do (Log.info "ws done tokens=%d chat_id=%d" out-tok saved-id)
+                                    (ws-send-done ws out-tok saved-id))
+                              (do
+                                (Log.error "ws upstream ended without completion marker after %d tokens, chat_id=%d"
+                                           out-tok
+                                           saved-id)
+                                (ws-send-truncated ws out-tok saved-id))))))
                     (Result.Error e)
                       (let [err (LLMError.str &e)]
                         (do (Log.error "ws llm error: %s" &err)
